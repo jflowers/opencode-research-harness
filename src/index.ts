@@ -2,6 +2,7 @@ import { existsSync } from "node:fs"
 import { join } from "node:path"
 import type { Hooks, Plugin, PluginInput, PluginModule } from "@opencode-ai/plugin"
 import { tool } from "@opencode-ai/plugin"
+import { Plugin as PluginV2 } from "@opencode/plugin"
 import { CATEGORIES, CONFIDENCES, RELATIONS, STATUSES } from "./claims"
 import { loadConfig } from "./config"
 import { registerSkills } from "./skills"
@@ -21,10 +22,13 @@ import {
 } from "./modules/topic"
 import { injectedPart, recordInjectedArgs, registerLoad, releaseLoad, snapshotArgs } from "./shared-state"
 import type { ToolOutput } from "./tool-output"
+import { attachV2 } from "./v2"
 
 export { HarnessContext, Rejection } from "./context"
 
 const SERVICE = "research-harness"
+/** The plugin id on both runtimes; v2 scopes the plugin's storage by it. */
+const PLUGIN_ID = "research-harness"
 
 function makeLogger(client: PluginInput["client"] | undefined): Logger {
   const send = (level: "warn" | "error", message: string) => {
@@ -302,31 +306,56 @@ export function createHarness(ctx: HarnessContext): Hooks {
   }
 }
 
-const server: Plugin = async (input, options) => {
-  const log = makeLogger(input.client)
+/**
+ * Shared by both entrypoints: the hooks for one project directory, or null
+ * when the plugin stays inert (not a research workspace, a duplicate load,
+ * or a start failure).
+ */
+function start(directory: string, options: Record<string, unknown> | undefined, log: Logger): { ctx: HarnessContext; hooks: Hooks } | null {
   try {
-    const config = loadConfig(input.directory, options)
-    if (!existsSync(join(input.directory, config.topicsDir))) return {} // NFR-4: not a research workspace
+    const config = loadConfig(directory, options)
+    if (!existsSync(join(directory, config.topicsDir))) return null // NFR-4: not a research workspace
 
-    const others = registerLoad(input.directory, import.meta.url)
+    const others = registerLoad(directory, import.meta.url)
     if (others.length) {
       log.warn(
-        `opencode-research-harness is loaded more than once for ${input.directory} (already running from ${others.join(", ")}; skipping ${import.meta.url}). Remove the duplicate plugin entry.`,
+        `opencode-research-harness is loaded more than once for ${directory} (already running from ${others.join(", ")}; skipping ${import.meta.url}). Remove the duplicate plugin entry.`,
       )
-      return {}
+      return null
     }
-    const ctx = new HarnessContext(input.directory, config, log)
+    const ctx = new HarnessContext(directory, config, log)
     const hooks = createHarness(ctx)
     const dispose = hooks.dispose
     hooks.dispose = async () => {
       await dispose?.()
-      releaseLoad(input.directory, import.meta.url)
+      releaseLoad(directory, import.meta.url)
     }
-    return hooks
+    return { ctx, hooks }
   } catch (err) {
     log.error(`plugin start failed, harness disabled: ${errorText(err)}`)
-    return {}
+    return null
   }
 }
 
-export default { id: "research-harness", server } satisfies PluginModule
+/** OpenCode v1 (1.18.29+ object entrypoint). */
+const server: Plugin = async (input, options) => start(input.directory, options, makeLogger(input.client))?.hooks ?? {}
+
+/** v2 has no log API on the plugin context; its server log keeps plugin stderr. */
+const consoleLogger: Logger = {
+  warn: (m) => console.warn(`[${SERVICE}] ${m}`),
+  error: (m) => console.error(`[${SERVICE}] ${m}`),
+}
+
+/** OpenCode v2. */
+async function setup(ctx: PluginV2.Context): Promise<PluginV2.Cleanup | void> {
+  const started = start(ctx.location.directory, ctx.options as Record<string, unknown>, consoleLogger)
+  if (!started) return
+  try {
+    return await attachV2(ctx, started.hooks, started.ctx, consoleLogger)
+  } catch (err) {
+    // attachV2 has already undone its registrations and disposed the hooks.
+    consoleLogger.error(`v2 setup failed, harness disabled: ${errorText(err)}`)
+  }
+}
+
+export default { ...PluginV2.define({ id: PLUGIN_ID, setup }), server } satisfies PluginModule

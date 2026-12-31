@@ -10,15 +10,37 @@ An opencode plugin for multi-topic research workspaces (a repo with `topics/<slu
 
 The design is in [SPEC.md](SPEC.md). Phase 1 is topic, ledger, gate and export; phase 2 is the ratchet.
 
+## Supported OpenCode versions
+
+One package runs on both:
+
+| OpenCode | Entry | Tested in CI |
+|---|---|---|
+| v1, 1.19.0 or newer | `server()` (the object entrypoint, which v1 loads from 1.18.29) | the unit tests (`bun test`), against `@opencode-ai/plugin` 1.19.6 |
+| v2, 2.7.0 | `setup()` from `Plugin.define` (`@opencode/plugin` 2.7.0, pinned exactly) | `scripts/v2-smoke.ts` loads the packed package in the v2.7.0 binary |
+
+The default export is `{ ...Plugin.define({ id: "research-harness", setup }), server }`. Both entries build the same harness (`createHarness`); [`src/v2.ts`](src/v2.ts) maps its hooks onto v2's domain hooks and transforms. Other v2 releases are likely to work but are untested; the CI pin and the `@opencode/plugin` pin move together.
+
+The plugin uses two Bun APIs, `bun:sqlite` (the working ledger) and `Bun.Glob` (synthesis globs). v2.7.0 runs plugins on Bun 1.4.4, where both work.
+
 ## Install
 
 In the research workspace's `opencode.json` (or the global
 `~/.config/opencode/opencode.jsonc`, since the plugin does nothing outside a
-research workspace):
+research workspace). On v1:
 
 ```jsonc
 {
   "plugin": ["opencode-research-harness"]
+}
+```
+
+On v2 the key is `plugins`, and options go in an object
+(`{ "package": "opencode-research-harness", "options": { … } }`):
+
+```jsonc
+{
+  "plugins": ["opencode-research-harness"]
 }
 ```
 
@@ -29,7 +51,16 @@ package name.
 
 Load it **once**: from the global config or the project config, not both. A second copy for the same directory disables itself and logs a warning. Do not load `opencode-agent-supervisor` from the project config either; it is already global.
 
-The plugin does nothing in a directory without `topics/`.
+The plugin does nothing in a directory without `topics/`, on either version.
+
+### Differences on v2
+
+- **Tools** are offered to the model directly, not only inside Code Mode (`codemode: false`).
+- **`/topic`** is a command the plugin registers. On v1 it rewrites the workspace's own `/topic` command; on v2 it runs the action and sends the result as the prompt.
+- **`RESEARCH_TOPIC`**: v2's shell hook carries no session, so the plugin matches each shell to the `shell` tool call that started it (by command). A shell the user opens gets no topic, as on v1.
+- **`bash` rules apply to v2's `shell` tool** (`ratchet.bashPattern`, the out-of-topic write check).
+- **Logs** go to the OpenCode server's stderr (`[research-harness] …`); v2 has no plugin log API.
+- **Not yet verified on v2:** the Dewey scoping and rejections, which depend on v2's MCP tool names matching `dewey.*` in the config, and the supervisor's `injectedArgs` handoff (the harness side is unchanged).
 
 ## Configuration
 
@@ -106,4 +137,13 @@ trusted publisher on npmjs.com is updated.
 ```bash
 bun test
 bun run typecheck
+```
+
+The v2 smoke test needs the v2 binary and an installed copy of the package (what CI's `opencode v2` job does):
+
+```bash
+npm pack --pack-destination /tmp/pkg
+(mkdir -p /tmp/inst && cd /tmp/inst && echo '{"private":true}' > package.json && npm i /tmp/pkg/*.tgz)
+(cd /tmp && npm pack @opencode/cli-linux-x64@2.7.0 && tar xzf opencode-cli-linux-x64-2.7.0.tgz)
+bun scripts/v2-smoke.ts /tmp/package/bin/opencode /tmp/inst/node_modules/opencode-research-harness
 ```
